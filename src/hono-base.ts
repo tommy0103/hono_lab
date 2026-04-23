@@ -7,6 +7,7 @@
 import { compose } from './compose'
 import { Context } from './context'
 import type { ExecutionContext } from './context'
+import { findDependencyCycle, getPluginDependsOn, getPluginName, isPlugin } from './plugin'
 import type { Router } from './router'
 import { METHODS, METHOD_NAME_ALL, METHOD_NAME_ALL_LOWERCASE } from './router'
 import type {
@@ -123,6 +124,39 @@ class Hono<
 
   routes: RouterRoute[] = []
 
+  // Cumulative plugin dependency graph: name -> declared dependsOn list.
+  // Populated as plugin handlers are registered via `app.use(...)`. Used
+  // for *registration-time* cycle detection so users get errors at app
+  // setup, not at first request.
+  #pluginGraph: Map<string, readonly string[]> = new Map()
+
+  /**
+   * Inspect a handler being registered; if it carries plugin metadata,
+   * add it to the cumulative graph and re-run cycle detection. Throws
+   * with a descriptive error listing the cycle if one is introduced.
+   */
+  #registerPluginIfAny(handler: unknown): void {
+    if (typeof handler !== 'function' || !isPlugin(handler as any)) {
+      return
+    }
+    const name = getPluginName(handler as any) as string
+    const deps = getPluginDependsOn(handler as any)
+    // Last registration wins for the recorded dependsOn (matches the
+    // "later overrides" semantics of plain middleware redefinition).
+    this.#pluginGraph.set(name, deps)
+    const cycle = findDependencyCycle(this.#pluginGraph)
+    if (cycle) {
+      // Roll back so subsequent registrations don't keep tripping.
+      this.#pluginGraph.delete(name)
+      const err = new Error(
+        `Plugin dependency cycle detected: ${cycle.join(' -> ')}. ` +
+          'Remove one of the `dependsOn` declarations to break the cycle.'
+      )
+      err.name = 'PluginDependencyError'
+      throw err
+    }
+  }
+
   constructor(options: HonoOptions<E> = {}) {
     // Implementation of app.get(...handlers[]) or app.get(path, ...handlers[])
     const allMethods = [...METHODS, METHOD_NAME_ALL_LOWERCASE]
@@ -162,6 +196,7 @@ class Hono<
         handlers.unshift(arg1)
       }
       handlers.forEach((handler) => {
+        this.#registerPluginIfAny(handler)
         this.#addRoute(METHOD_NAME_ALL, this.#path, handler)
       })
       return this as any

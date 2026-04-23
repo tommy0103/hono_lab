@@ -1,5 +1,6 @@
 import { compose } from './compose'
 import { Context } from './context'
+import { definePlugin } from './plugin'
 import type { Params } from './router'
 import type { Next } from './types'
 
@@ -747,5 +748,83 @@ describe('Compose', function () {
 
     expect(ctx.get('middleware')).toEqual(1)
     expect(ctx.get('next')).toEqual(1)
+  })
+})
+
+describe('compose with plugin handlers', () => {
+  type MiddlewareTuple = [[Function, unknown], Params]
+  const tuple = (fn: Function): MiddlewareTuple => [[fn, undefined], {}]
+
+  it('reorders plugin handlers by dependency before dispatch', async () => {
+    const order: string[] = []
+    const a = definePlugin({
+      name: 'a',
+      handler: async (_c: Context, next: Next) => {
+        order.push('a')
+        await next()
+      },
+    })
+    const b = definePlugin({
+      name: 'b',
+      dependsOn: ['a'],
+      handler: async (_c: Context, next: Next) => {
+        order.push('b')
+        await next()
+      },
+    })
+
+    // Registered in reverse order — compose must topologically sort.
+    const middleware: MiddlewareTuple[] = [tuple(b), tuple(a)]
+    const ctx = new Context(new Request('http://localhost/'))
+    await compose(middleware)(ctx)
+    expect(order).toEqual(['a', 'b'])
+  })
+
+  it('does not touch non-plugin chains (fast path / zero-overhead)', async () => {
+    const order: string[] = []
+    const middleware: MiddlewareTuple[] = [
+      tuple(async (_c: Context, next: Next) => {
+        order.push('1')
+        await next()
+        order.push('1-end')
+      }),
+      tuple(async (_c: Context, next: Next) => {
+        order.push('2')
+        await next()
+      }),
+    ]
+    const ctx = new Context(new Request('http://localhost/'))
+    await compose(middleware)(ctx)
+    expect(order).toEqual(['1', '2', '1-end'])
+  })
+
+  it('treats non-plugin handlers as barriers between plugin runs', async () => {
+    const order: string[] = []
+    const a = definePlugin({
+      name: 'a',
+      handler: async (_c: Context, next: Next) => {
+        order.push('a')
+        await next()
+      },
+    })
+    const b = definePlugin({
+      name: 'b',
+      handler: async (_c: Context, next: Next) => {
+        order.push('b')
+        await next()
+      },
+    })
+    const middleware: MiddlewareTuple[] = [
+      tuple(a),
+      tuple(async (_c: Context, next: Next) => {
+        order.push('plain')
+        await next()
+      }),
+      tuple(b),
+    ]
+    const ctx = new Context(new Request('http://localhost/'))
+    await compose(middleware)(ctx)
+    // Each plugin is alone in its run → original order preserved.
+    expect(order).toEqual(['a', 'plain', 'b'])
   })
 })

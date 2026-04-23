@@ -2486,3 +2486,94 @@ export abstract class FetchEventLike {
   abstract passThroughOnException(): void
   abstract waitUntil(promise: Promise<void>): void
 }
+
+////////////////////////////////////////
+//////                            //////
+//////  Plugin Type Registry      //////
+//////                            //////
+////////////////////////////////////////
+
+/**
+ * Module-augmentable registry mapping plugin name → the variables that plugin
+ * injects into the {@link Context} (its `provides` map).
+ *
+ * Users (or the plugin author themselves) augment this interface so that any
+ * downstream plugin / handler that declares `dependsOn: ['name']` automatically
+ * receives a `Context` whose `Variables` type contains the union of all
+ * transitively-declared `provides`.
+ *
+ * @example
+ * ```ts
+ * // In auth-plugin.ts
+ * declare module 'hono' {
+ *   interface HonoPluginRegistry {
+ *     auth: { user: { id: string; name: string } }
+ *   }
+ * }
+ * export const auth = definePlugin({
+ *   name: 'auth',
+ *   provides: undefined as unknown as { user: { id: string; name: string } },
+ *   handler: async (c, next) => { c.set('user', { id: '1', name: 'a' }); await next() }
+ * })
+ *
+ * // In another plugin:
+ * export const protected_ = definePlugin({
+ *   name: 'protected',
+ *   dependsOn: ['auth'],
+ *   handler: (c) => {
+ *     const user = c.get('user') // ← typed as { id: string; name: string }
+ *     return c.json(user)
+ *   }
+ * })
+ * ```
+ *
+ * Augmentation is purely compile-time — there is no runtime cost.
+ */
+export interface HonoPluginRegistry {}
+
+/**
+ * Resolve the `Variables` map injected by a single plugin name (looking it up
+ * in {@link HonoPluginRegistry}). If the name is not registered, resolves to
+ * `{}` so missing augmentations degrade gracefully (the user just doesn't get
+ * key auto-completion).
+ */
+export type ProvidesOf<Name extends string> = Name extends keyof HonoPluginRegistry
+  ? HonoPluginRegistry[Name] extends object
+    ? HonoPluginRegistry[Name]
+    : {}
+  : {}
+
+/**
+ * Recursively resolve the union of `provides` maps for a tuple of plugin
+ * names. We bound the recursion via TypeScript's tuple-recursion (the input is
+ * a `readonly string[]`/tuple). For each element we look up `ProvidesOf` and
+ * intersect.
+ *
+ * Note: we intentionally do NOT walk transitive `dependsOn` of dependencies at
+ * the type level — instead, the convention is that the registry entry for a
+ * given plugin should already include everything that plugin guarantees (the
+ * plugin author can intersect `ProvidesOf<'parent-dep'>` into their own
+ * registry entry if they want to re-export). This keeps the type-level work
+ * O(deps.length) and avoids deep recursion / circularity issues.
+ */
+export type MergeProvides<Deps extends readonly string[]> = Deps extends readonly [
+  infer Head extends string,
+  ...infer Tail extends readonly string[],
+]
+  ? ProvidesOf<Head> & MergeProvides<Tail>
+  : {}
+
+/**
+ * Build the `Env` that a plugin handler sees: the supplied base `Env` (if any)
+ * intersected with this plugin's own `Provides` and the merged `Provides` of
+ * all declared dependencies.
+ */
+export type PluginEnv<
+  Deps extends readonly string[],
+  Provides extends object,
+  Base extends Env = BlankEnv,
+> = {
+  Bindings: Base['Bindings'] extends object ? Base['Bindings'] : {}
+  Variables: (Base['Variables'] extends object ? Base['Variables'] : {}) &
+    Simplify<MergeProvides<Deps> & Provides>
+}

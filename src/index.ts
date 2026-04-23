@@ -50,3 +50,9 @@ export type { InferRequestType, InferResponseType, ClientRequestOptions } from '
  * Hono framework for building web applications.
  */
 export { Hono }
+
+/**
+ * Plugin / dependency-aware middleware helper.
+ */
+export { definePlugin } from './plugin'
+export type { DefinePluginOptions, PluginHandler } from './plugin'

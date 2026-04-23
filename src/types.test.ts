@@ -6,6 +6,7 @@ import { createMiddleware } from './helper/factory'
 import { testClient } from './helper/testing'
 import { Hono } from './hono'
 import { poweredBy } from './middleware/powered-by'
+import { definePlugin } from './plugin'
 import type {
   AddParam,
   Env,
@@ -20,7 +21,7 @@ import type {
   RemoveQuestion,
   ResponseFormat,
   ToSchema,
-  TypedResponse,
+  TypedResponse, MergeProvides, PluginEnv, ProvidesOf 
 } from './types'
 import type { ContentfulStatusCode, StatusCode } from './utils/http-status'
 import type { Equal, Expect } from './utils/types'
@@ -3859,5 +3860,140 @@ describe('Routes before .use() with explicit paths (#4388)', () => {
       }
     }
     type verify = Expect<Equal<Expected, Actual>>
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Plugin type-system: HonoPluginRegistry / ProvidesOf / MergeProvides /
+// PluginEnv / definePlugin context inference.
+//
+// These tests verify that downstream plugins automatically receive a
+// `Context` whose `Variables` is the union of all transitively-declared
+// `provides` from their dependencies, looked up via the augmentable
+// `HonoPluginRegistry` interface.
+// ---------------------------------------------------------------------------
+
+
+interface PluginTestUser {
+  id: string
+  email: string
+}
+interface PluginTestTracer {
+  traceId: string
+  spanId: string
+}
+
+declare module './types' {
+  interface HonoPluginRegistry {
+    'pt:auth': { user: PluginTestUser }
+    'pt:tracer': PluginTestTracer
+  }
+}
+
+describe('Plugin type registry', () => {
+  it('ProvidesOf resolves a registered plugin to its provides map', () => {
+    type R = ProvidesOf<'pt:auth'>
+    type Verify = Expect<Equal<R, { user: PluginTestUser }>>
+    const _v = true as Verify
+    expect(_v).toBe(true)
+  })
+
+  it('ProvidesOf falls back to {} for unregistered plugin names', () => {
+    type R = ProvidesOf<'pt:not-registered'>
+    type Verify = Expect<Equal<R, {}>>
+    const _v = true as Verify
+    expect(_v).toBe(true)
+  })
+
+  it('MergeProvides intersects provides of multiple deps', () => {
+    type R = MergeProvides<readonly ['pt:auth', 'pt:tracer']>
+    expectTypeOf<R>().toMatchTypeOf<{
+      user: PluginTestUser
+      traceId: string
+      spanId: string
+    }>()
+  })
+
+  it('PluginEnv merges Base, own provides, and dep provides', () => {
+    type E = PluginEnv<
+      readonly ['pt:auth'],
+      { extra: number },
+      { Bindings: { KV: string }; Variables: { existing: boolean } }
+    >
+    expectTypeOf<E['Bindings']>().toMatchTypeOf<{ KV: string }>()
+    expectTypeOf<E['Variables']>().toMatchTypeOf<{
+      existing: boolean
+      user: PluginTestUser
+      extra: number
+    }>()
+  })
+})
+
+describe('definePlugin handler context inference', () => {
+  it('handler with own provides — c.set / c.get are typed', () => {
+    const auth = definePlugin<{ user: PluginTestUser }>({
+      name: 'pt:auth-impl',
+      handler: async (c, next) => {
+        c.set('user', { id: '1', email: 'a@b.c' })
+        const u = c.get('user')
+        expectTypeOf(u).toEqualTypeOf<PluginTestUser>()
+        await next()
+      },
+    })
+    expect(typeof auth).toBe('function')
+  })
+
+  it('handler depending on a registered plugin auto-infers c.get', () => {
+    const protectedRoute = definePlugin({
+      name: 'pt:protected',
+      dependsOn: ['pt:auth'] as const,
+      handler: async (c, next) => {
+        const user = c.get('user')
+        expectTypeOf(user).toEqualTypeOf<PluginTestUser>()
+        await next()
+      },
+    })
+    expect(typeof protectedRoute).toBe('function')
+  })
+
+  it('handler depending on multiple plugins sees the union', () => {
+    const both = definePlugin({
+      name: 'pt:both',
+      dependsOn: ['pt:auth', 'pt:tracer'] as const,
+      handler: async (c, next) => {
+        expectTypeOf(c.get('user')).toEqualTypeOf<PluginTestUser>()
+        expectTypeOf(c.get('traceId')).toEqualTypeOf<string>()
+        expectTypeOf(c.get('spanId')).toEqualTypeOf<string>()
+        await next()
+      },
+    })
+    expect(typeof both).toBe('function')
+  })
+
+  it('depending on an unregistered plugin name still type-checks (graceful)', () => {
+    const downstream = definePlugin({
+      name: 'pt:downstream-of-unknown',
+      dependsOn: ['pt:nope'] as const,
+      handler: async (_c, next) => {
+        await next()
+      },
+    })
+    expect(typeof downstream).toBe('function')
+  })
+
+  it('zero runtime cost: definePlugin attaches metadata only', () => {
+    const p = definePlugin<{ x: number }>({
+      name: 'pt:zerocost',
+      handler: async (_c, next) => next(),
+    })
+    // Metadata is attached as own properties; no extra closures or
+    // wrappers beyond the single delegating arrow function.
+    const keys = Object.keys(p as unknown as object)
+    expect(keys).toContain('__honoPluginName')
+    expect(keys).toContain('__honoPluginDependsOn')
+    expect((p as unknown as { __honoPluginName: string }).__honoPluginName).toBe('pt:zerocost')
+    expect(
+      (p as unknown as { __honoPluginDependsOn: readonly string[] }).__honoPluginDependsOn
+    ).toEqual([])
   })
 })
